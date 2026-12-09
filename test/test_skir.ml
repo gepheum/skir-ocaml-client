@@ -214,12 +214,13 @@ let test_service () =
     exit 0
   | pid ->
     let client =
-      Skir.Service_client.create
+      (Skir.Service_client.create [@alert "-deprecated"])
         (Printf.sprintf "http://localhost:%d/myapi" port)
     in
     let rpc_res =
       assert_ok
-        (Skir.Service_client.invoke_remote client echo_method "ping")
+        ((Skir.Service_client.invoke_remote [@alert "-deprecated"]) client
+           echo_method "ping")
     in
     assert (rpc_res = "ping:from_tcp");
     ignore (Unix.waitpid [] pid);
@@ -317,10 +318,414 @@ let test_invalid_wire_tags () =
   assert (
     assert_ok (Skir.from_bytes Skir.hash64_serializer neg_inf_f64_bytes) = 0L)
 
+let test_method_descriptors () =
+  let m1 : (string, string) Skir.method_ =
+    {
+      name = "Unary";
+      number = 1L;
+      request_serializer = Skir.string_serializer;
+      response_serializer = Skir.string_serializer;
+      doc = "Unary doc";
+    }
+  in
+  let m2 : (string, string) Skir.response_streaming_method =
+    {
+      name = "RespStream";
+      number = 2L;
+      request_serializer = Skir.string_serializer;
+      response_serializer = Skir.string_serializer;
+      doc = "";
+    }
+  in
+  let m3 : (string, string) Skir.request_streaming_method =
+    {
+      name = "ReqStream";
+      number = 3L;
+      request_serializer = Skir.string_serializer;
+      response_serializer = Skir.string_serializer;
+      doc = "";
+    }
+  in
+  let m4 : (string, string) Skir.bidi_streaming_method =
+    {
+      name = "BidiStream";
+      number = 4L;
+      request_serializer = Skir.string_serializer;
+      response_serializer = Skir.string_serializer;
+      doc = "";
+    }
+  in
+  assert (not (Skir.Method.request_stream m1));
+  assert (not (Skir.Method.response_stream m1));
+  assert (not (Skir.Response_streaming_method.request_stream m2));
+  assert (Skir.Response_streaming_method.response_stream m2);
+  assert (Skir.Request_streaming_method.request_stream m3);
+  assert (not (Skir.Request_streaming_method.response_stream m3));
+  assert (Skir.Bidi_streaming_method.request_stream m4);
+  assert (Skir.Bidi_streaming_method.response_stream m4);
+  let a1 = Skir.Any_method.of_method m1 in
+  let a2 = Skir.Any_method.of_response_streaming_method m2 in
+  let a3 = Skir.Any_method.of_request_streaming_method m3 in
+  let a4 = Skir.Any_method.of_bidi_streaming_method m4 in
+  assert (a1.name = "Unary" && (not a1.request_stream) && not a1.response_stream);
+  assert (a2.name = "RespStream" && (not a2.request_stream) && a2.response_stream);
+  assert (a3.name = "ReqStream" && a3.request_stream && not a3.response_stream);
+  assert (a4.name = "BidiStream" && a4.request_stream && a4.response_stream)
+
+let test_headers () =
+  let h0 = Skir.Headers.empty in
+  assert (Skir.Headers.is_empty h0);
+  let h1 =
+    h0
+    |> Skir.Headers.set "X-Test" "one"
+    |> Skir.Headers.append "x-test" "two"
+    |> Skir.Headers.set "Authorization" "Bearer tok"
+  in
+  assert (Skir.Headers.is_empty h0);
+  assert (not (Skir.Headers.is_empty h1));
+  assert (Skir.Headers.has "X-TEST" h1);
+  assert (Skir.Headers.get_first "x-test" h1 = Some "one");
+  assert (Skir.Headers.get_all "X-Test" h1 = [ "one"; "two" ]);
+  assert (Skir.Headers.get "x-test" h1 = Some "one, two");
+  let h2 = Skir.Headers.set "X-Test" "replaced" h1 in
+  assert (Skir.Headers.get_all "x-test" h2 = [ "replaced" ]);
+  let h3 = Skir.Headers.delete "authorization" h2 in
+  assert (not (Skir.Headers.has "authorization" h3));
+  let h_from_mm =
+    Skir.Headers.from_multi_map [ ("X-A", [ "1"; "2" ]); ("X-B", [ "3" ]) ]
+  in
+  assert (Skir.Headers.to_multi_map h_from_mm = [ ("x-a", [ "1"; "2" ]); ("x-b", [ "3" ]) ]);
+  let overridden =
+    Skir.Headers.overridden_with h_from_mm
+      (Skir.Headers.of_list [ ("x-a", "9"); ("x-c", "4") ])
+  in
+  assert (Skir.Headers.get_all "x-a" overridden = [ "9" ]);
+  assert (Skir.Headers.get_all "x-b" overridden = [ "3" ]);
+  assert (Skir.Headers.get_all "x-c" overridden = [ "4" ]);
+  let merged =
+    Skir.Headers.merged_with h_from_mm (Skir.Headers.of_list [ ("x-a", "9") ])
+  in
+  assert (Skir.Headers.get_all "x-a" merged = [ "1"; "2"; "9" ])
+
+let test_rpc_error () =
+  let all_codes =
+    [
+      Skir.Cancelled;
+      Skir.Unknown;
+      Skir.Invalid_argument;
+      Skir.Deadline_exceeded;
+      Skir.Not_found;
+      Skir.Already_exists;
+      Skir.Permission_denied;
+      Skir.Resource_exhausted;
+      Skir.Failed_precondition;
+      Skir.Aborted;
+      Skir.Out_of_range;
+      Skir.Unimplemented;
+      Skir.Internal;
+      Skir.Unavailable;
+      Skir.Data_loss;
+      Skir.Unauthenticated;
+    ]
+  in
+  List.iteri
+    (fun idx code ->
+      let wire = idx + 1 in
+      assert (Skir.Rpc_error.wire_number code = wire);
+      assert (Skir.Rpc_error.of_wire_number wire = Some code);
+      let s = Skir.Rpc_error.code_to_string code in
+      assert (Skir.Rpc_error.code_of_string s = Some code);
+      let http = Skir.Rpc_error.to_http_status code in
+      assert (http >= 400 && http < 600))
+    all_codes;
+  assert (Skir.Rpc_error.of_http_status 404 = Skir.Not_found);
+  assert (Skir.Rpc_error.of_http_status 401 = Skir.Unauthenticated);
+  assert (Skir.Rpc_error.of_http_status 503 = Skir.Unavailable);
+  assert (Skir.Rpc_error.of_http_status 429 = Skir.Resource_exhausted);
+  let err =
+    Skir.Rpc_error.create Skir.Invalid_argument "bad input"
+    |> Skir.Rpc_error.with_detail Skir.string_serializer "field:name"
+    |> Skir.Rpc_error.with_detail Skir.int32_serializer 42l
+    |> Skir.Rpc_error.with_detail Skir.string_serializer "field:age"
+  in
+  assert (Skir.Rpc_error.get_detail Skir.string_serializer err = Some "field:name");
+  assert (Skir.Rpc_error.get_details Skir.string_serializer err = [ "field:name"; "field:age" ]);
+  assert (Skir.Rpc_error.get_detail Skir.int32_serializer err = Some 42l);
+  assert (Skir.Rpc_error.get_detail Skir.bool_serializer err = None);
+  let b64 = Skir.Rpc_error.encode_details_base64 err.raw_details in
+  let decoded_raw = Skir.Rpc_error.decode_details_base64 b64 in
+  let err2 = Skir.Rpc_error.create ~raw_details:decoded_raw Skir.Invalid_argument "bad input" in
+  assert (Skir.Rpc_error.get_details Skir.string_serializer err2 = [ "field:name"; "field:age" ]);
+  assert (Skir.Rpc_error.get_detail Skir.int32_serializer err2 = Some 42l)
+
+let test_simple_rpc_client_and_service_errors () =
+  let fail_method : (string option, string) Skir.Method.t =
+    {
+      name = "FailOrEcho";
+      number = 202L;
+      request_serializer = Skir.optional_serializer Skir.string_serializer;
+      response_serializer = Skir.string_serializer;
+      doc = "";
+    }
+  in
+  let logged = ref 0 in
+  let svc =
+    Skir.Service.create ~error_logger:(fun _ -> incr logged) ()
+  in
+  Skir.Service.add_method svc fail_method (fun req _meta ->
+      match req with
+      | None -> "was_null"
+      | Some "not_found" ->
+        Skir.Rpc_error.raise_error Skir.Not_found "missing item"
+      | Some "boom" -> failwith "secret internal crash"
+      | Some s -> "ok:" ^ s);
+  (* JSON object with explicit null request *)
+  let r_null =
+    Skir.Service.handle_request svc "{\"method\":\"FailOrEcho\",\"request\":null}" ()
+  in
+  assert (r_null.status_code = 200);
+  assert (r_null.data = "\"was_null\"");
+  (* Rpc_error maps to 404 and preserves message *)
+  let r_nf =
+    Skir.Service.handle_request svc "FailOrEcho:202::\"not_found\"" ()
+  in
+  assert (r_nf.status_code = 404);
+  assert (r_nf.data = "missing item");
+  assert (!logged = 1);
+  (* Unexpected error is masked by default *)
+  let r_boom = Skir.Service.handle_request svc "FailOrEcho:202::\"boom\"" () in
+  assert (r_boom.status_code = 500);
+  assert (r_boom.data = "server error");
+  assert (!logged = 2);
+
+  (* Simple_rpc_client with custom transport (structured error + headers + deadline) *)
+  let detail_b64 =
+    let e =
+      Skir.Rpc_error.create Skir.Permission_denied "denied"
+      |> Skir.Rpc_error.with_detail Skir.string_serializer "need_admin"
+    in
+    Skir.Rpc_error.encode_details_base64 e.raw_details
+  in
+  let seen_req_hdrs = ref Skir.Headers.empty in
+  let mock_transport ~url:_ ~headers ~body:_ ~timeout_ms:_ =
+    seen_req_hdrs := headers;
+    Ok
+      {
+        Skir.Simple_rpc_client.status_code = 403;
+        headers =
+          Skir.Headers.of_list
+            [
+              ("skir-status", "7");
+              ("skir-message", "access%20denied");
+              ("skir-status-details-bin", detail_b64);
+              ("x-resp", "yes");
+            ];
+        body = "access denied";
+      }
+  in
+  let client =
+    Skir.Simple_rpc_client.create
+      ~default_headers:(Skir.Headers.of_list [ ("x-auth", "default"); ("x-keep", "1") ])
+      ~transport:mock_transport "https://example.com/rpc"
+  in
+  let seen_resp_hdrs = ref Skir.Headers.empty in
+  (match
+     Skir.Simple_rpc_client.invoke_remote
+       ~headers:(Skir.Headers.of_list [ ("x-auth", "override") ])
+       ~on_headers:(fun h -> seen_resp_hdrs := h)
+       client fail_method (Some "hi")
+   with
+  | Ok _ -> failwith "Expected Rpc_error"
+  | Error err ->
+    assert (err.code = Skir.Permission_denied);
+    assert (err.message = "access denied");
+    assert (Skir.Rpc_error.get_detail Skir.string_serializer err = Some "need_admin");
+    assert (Skir.Headers.get_first "x-resp" !seen_resp_hdrs = Some "yes");
+    assert (Skir.Headers.get_first "x-auth" !seen_req_hdrs = Some "override");
+    assert (Skir.Headers.get_first "x-keep" !seen_req_hdrs = Some "1"));
+  (* Expired deadline returns Deadline_exceeded without calling transport *)
+  (match
+     Skir.Simple_rpc_client.invoke_remote ~deadline_ms:1L client fail_method
+       (Some "hi")
+   with
+  | Error err -> assert (err.code = Skir.Deadline_exceeded)
+  | Ok _ -> failwith "Expected Deadline_exceeded");
+  Skir.Simple_rpc_client.close client;
+  match Skir.Simple_rpc_client.invoke_remote client fail_method (Some "hi") with
+  | Error err -> assert (err.code = Skir.Cancelled)
+  | Ok _ -> failwith "Expected Cancelled after close"
+
+let test_max_nesting_depth () =
+  let assert_ok = function
+    | Ok _ -> ()
+    | Error e -> failwith ("expected Ok, got Error: " ^ e)
+  in
+  let assert_err = function
+    | Ok _ -> failwith "expected Error, got Ok"
+    | Error _ -> ()
+  in
+  (* JSON depth counts containers rather than scalar values *)
+  List.iter
+    (fun json ->
+      assert_ok (Skir.Depth_utils.expect_json_depth_within_limit json 0))
+    [ "0"; "true"; "null"; "\"text\"" ];
+  List.iter
+    (fun json ->
+      assert_ok (Skir.Depth_utils.expect_json_depth_within_limit json 1);
+      assert_err (Skir.Depth_utils.expect_json_depth_within_limit json 0))
+    [ "[]"; "{}"; "[0]"; "{\"key\":0}"; "[0,1,2]" ];
+  List.iter
+    (fun json ->
+      assert_ok (Skir.Depth_utils.expect_json_depth_within_limit json 2);
+      assert_err (Skir.Depth_utils.expect_json_depth_within_limit json 1))
+    [ "[[0]]"; "{\"key\":[]}"; "[{},[]]" ];
+
+  (* JSON strings ignore delimiters and handle escaped quotes and backslashes *)
+  let tricky = "[{]}\"\\\"\\\\" in
+  let encoded_str = Skir.to_dense_json_code Skir.string_serializer tricky in
+  assert_ok (Skir.Depth_utils.expect_json_depth_within_limit encoded_str 0);
+  let list_str_ser = Skir.list_serializer Skir.string_serializer in
+  assert_ok
+    (Skir.Depth_utils.expect_json_depth_within_limit
+       (Skir.to_dense_json_code list_str_ser [ tricky ])
+       1);
+  assert_ok (Skir.Depth_utils.expect_json_depth_within_limit "{\"[\\\"{\":0}" 1);
+  assert_err
+    (Skir.Depth_utils.expect_json_depth_within_limit
+       ("[" ^ encoded_str ^ ",[]]")
+       1);
+  assert_err (Skir.Depth_utils.expect_json_depth_within_limit "]" 1);
+  assert_err (Skir.Depth_utils.expect_json_depth_within_limit "[0" 1);
+  assert_err (Skir.Depth_utils.expect_json_depth_within_limit "\"abc" 1);
+
+  (* Binary depth counts arrays including empty arrays *)
+  let strip_prefix s = String.sub s 4 (String.length s - 4) in
+  let scalar_bytes = strip_prefix (Skir.to_bytes Skir.int32_serializer 42l) in
+  assert_ok (Skir.Depth_utils.expect_binary_depth_within_limit scalar_bytes 0);
+
+  let list_i32 = Skir.list_serializer Skir.int32_serializer in
+  List.iter
+    (fun values ->
+      let payload = strip_prefix (Skir.to_bytes list_i32 values) in
+      assert_ok (Skir.Depth_utils.expect_binary_depth_within_limit payload 1);
+      assert_err (Skir.Depth_utils.expect_binary_depth_within_limit payload 0))
+    [ []; [ 0l ]; [ 0l; 1l ]; [ 0l; 1l; 2l ]; [ 0l; 1l; 2l; 3l ] ];
+
+  let nested_i32 = Skir.list_serializer list_i32 in
+  List.iter
+    (fun values ->
+      let payload = strip_prefix (Skir.to_bytes nested_i32 values) in
+      assert_ok (Skir.Depth_utils.expect_binary_depth_within_limit payload 2);
+      assert_err (Skir.Depth_utils.expect_binary_depth_within_limit payload 1))
+    [ [ [] ]; [ [ 0l ] ] ];
+
+  (* Binary skips scalar payloads rather than interpreting them as nesting *)
+  let scalar_payloads =
+    [
+      Skir.to_bytes Skir.int32_serializer (-1l);
+      Skir.to_bytes Skir.int32_serializer (-1000l);
+      Skir.to_bytes Skir.int32_serializer Int32.min_int;
+      Skir.to_bytes Skir.int32_serializer 1000l;
+      Skir.to_bytes Skir.int32_serializer Int32.max_int;
+      Skir.to_bytes Skir.int64_serializer Int64.min_int;
+      Skir.to_bytes Skir.hash64_serializer (-1L);
+      Skir.to_bytes Skir.float32_serializer 1.5;
+      Skir.to_bytes Skir.float64_serializer 1.5;
+      Skir.to_bytes Skir.string_serializer "[[[{";
+      Skir.to_bytes Skir.bytes_serializer "\247\250";
+    ]
+  in
+  List.iter
+    (fun payload ->
+      assert_ok
+        (Skir.Depth_utils.expect_binary_depth_within_limit
+           (strip_prefix payload) 0))
+    scalar_payloads;
+
+  (* Binary enum wrappers add nesting levels *)
+  List.iter
+    (fun wire ->
+      let payload = Printf.sprintf "%c\247\000" (Char.chr wire) in
+      assert_ok (Skir.Depth_utils.expect_binary_depth_within_limit payload 2);
+      assert_err (Skir.Depth_utils.expect_binary_depth_within_limit payload 1))
+    [ 251; 252; 253; 254 ];
+
+  (* Trailing binary bytes rejected *)
+  assert_err (Skir.Depth_utils.expect_binary_depth_within_limit "\000\000" 0);
+
+  (* Deep nesting (depth 10,000) handled iteratively without stack overflow *)
+  let depth = 10_000 in
+  let deep_json = String.make depth '[' ^ "0" ^ String.make depth ']' in
+  assert_ok (Skir.Depth_utils.expect_json_depth_within_limit deep_json depth);
+  assert_err
+    (Skir.Depth_utils.expect_json_depth_within_limit deep_json (depth - 1));
+  let deep_binary = String.make depth (Char.chr 247) ^ "\000" in
+  assert_ok
+    (Skir.Depth_utils.expect_binary_depth_within_limit deep_binary depth);
+  assert_err
+    (Skir.Depth_utils.expect_binary_depth_within_limit deep_binary (depth - 1));
+
+  (* Negative depth limits rejected by Depth_utils *)
+  assert_err (Skir.Depth_utils.expect_json_depth_within_limit "0" (-1));
+  assert_err (Skir.Depth_utils.expect_binary_depth_within_limit "\000" (-1));
+
+  (* Public serializer APIs *)
+  let value = [ [ 42l ] ] in
+  let json = Skir.to_dense_json_code nested_i32 value in
+  let binary = Skir.to_bytes nested_i32 value in
+  List.iter
+    (fun policy ->
+      assert (
+        Skir.from_json_code ~unrecognized_values:policy ~max_nesting_depth:2
+          nested_i32 json
+        = Ok value);
+      assert_err
+        (Skir.from_json_code ~unrecognized_values:policy ~max_nesting_depth:1
+           nested_i32 json);
+      List.iter
+        (fun bytes ->
+          assert (
+            Skir.from_bytes ~unrecognized_values:policy ~max_nesting_depth:2
+              nested_i32 bytes
+            = Ok value);
+          assert_err
+            (Skir.from_bytes ~unrecognized_values:policy ~max_nesting_depth:1
+               nested_i32 bytes))
+        [ binary; json ])
+    [ Skir.Drop; Skir.Keep ];
+
+  (* Negative depth limits disable checks in public APIs *)
+  let v1 = [ 42l ] in
+  let j1 = Skir.to_dense_json_code list_i32 v1 in
+  let b1 = Skir.to_bytes list_i32 v1 in
+  List.iter
+    (fun max_d ->
+      assert (Skir.from_json_code ~max_nesting_depth:max_d list_i32 j1 = Ok v1);
+      assert (Skir.from_bytes ~max_nesting_depth:max_d list_i32 b1 = Ok v1);
+      assert (Skir.from_bytes ~max_nesting_depth:max_d list_i32 j1 = Ok v1))
+    [ -1; -2 ];
+
+  (* Zero depth allows scalars and rejects containers *)
+  assert (Skir.from_json_code ~max_nesting_depth:0 Skir.int32_serializer "42" = Ok 42l);
+  assert (
+    Skir.from_bytes ~max_nesting_depth:0 Skir.int32_serializer
+      (Skir.to_bytes Skir.int32_serializer 42l)
+    = Ok 42l);
+  assert (Skir.from_bytes ~max_nesting_depth:0 Skir.int32_serializer "42" = Ok 42l);
+  assert_err (Skir.from_json_code ~max_nesting_depth:0 list_i32 "[]");
+  assert_err
+    (Skir.from_bytes ~max_nesting_depth:0 list_i32 (Skir.to_bytes list_i32 []));
+  assert_err (Skir.from_bytes ~max_nesting_depth:0 list_i32 "[]")
+
 let () =
   test_timestamps ();
   test_primitive_serializers ();
   test_struct_and_enum_adapters ();
   test_service ();
   test_invalid_wire_tags ();
+  test_method_descriptors ();
+  test_headers ();
+  test_rpc_error ();
+  test_simple_rpc_client_and_service_errors ();
+  test_max_nesting_depth ();
   print_endline "All OCaml skir_client unit tests passed!"
